@@ -175,6 +175,71 @@ class TestComplexDtype:
     assert "E" in results
 
 
+class TestSDCComplexInitialGuess:
+  """
+  Regression tests for issue #29: the SDC ansatz dropped the imaginary part of a
+  complex initial guess, and returned nan when ``state0_scale = 0``.
+
+  System: 3-site Hubbard ring with one up and one down electron, both placed in
+  the k = 2pi/3 plane wave. That orbital is intrinsically complex (no global phase
+  makes it real) and is a stationary point of the HF energy, so a correct solver
+  keeps it.
+  """
+
+  N = 3
+  U = 4.0
+
+  @pytest.fixture
+  def ring(self):
+    from autohf import AutoHFHamiltonian
+
+    N, U = self.N, self.U
+    T = -(np.roll(np.eye(N), 1, axis=1) + np.roll(np.eye(N), -1, axis=1))
+    ham = AutoHFHamiltonian(T=[T, T], U=U * np.eye(N), N=N)
+    pw = np.exp(2j * np.pi / 3 * np.arange(N))[:, None] / np.sqrt(N)
+    return ham, T, pw
+
+  def _hf_energy(self, T, orbs):
+    rdms = [o @ np.linalg.inv(o.conj().T @ o) @ o.conj().T for o in orbs]
+    E_kin = sum(np.einsum("ij,ji->", T, g) for g in rdms)
+    E_int = self.U * np.sum(np.diag(rdms[0]) * np.diag(rdms[1]))
+    return (E_kin + E_int).real
+
+  def _solve(self, ham, guess, **settings):
+    settings = dict(ansatz="SDC", batch_size=1, nelec=(1, 1), measure_spin=False) | settings
+    results, _ = solve_hf(ham, settings=settings, initial_guess=guess, verbosity=0)
+    return results
+
+  def test_keeps_imaginary_part(self, ring):
+    """Without optimization, the returned state is exactly the complex guess."""
+    ham, T, pw = ring
+    E_guess = self._hf_energy(T, [pw, pw])
+    # the bug is visible: dropping Im(pw) changes the energy (10/3 -> 4)
+    assert not np.isclose(E_guess, self._hf_energy(T, [pw.real, pw.real]))
+
+    results = self._solve(ham, np.hstack([pw, pw]), steps=-1)
+
+    up, dn = (np.asarray(o) for o in results["orbitals"])
+    assert np.allclose(up, pw)
+    assert np.allclose(dn, pw)
+    assert np.isclose(results["E"], E_guess)
+
+  def test_zero_noise(self, ring):
+    """The snippet from issue #29: optimizing from the guess with state0_scale = 0."""
+    ham, T, pw = ring
+    E_guess = self._hf_energy(T, [pw, pw])
+
+    results = self._solve(ham, np.hstack([pw, pw]), steps=1, state0_scale=0.0)
+
+    assert np.isfinite(results["E"])
+    up = np.asarray(results["orbitals"][0])
+    assert np.all(np.isfinite(up))
+    # pw is stationary, so the optimizer should stay on it (up to normalization and phase)
+    overlap = np.abs(pw.conj().T @ up) ** 2 / np.real(up.conj().T @ up)
+    assert np.isclose(overlap.item(), 1.0)
+    assert np.isclose(results["E"], E_guess)
+
+
 class TestSpinMeasurements:
   """Test spin measurement output functionality."""
 
